@@ -125,7 +125,14 @@ def setInterval(interval, func, *args):
     t.start()
     return stopped.set
 
-@app.task(ignore_result=True, time_limit=settings.WORKERS_MAX_TIME_LIMIT)
+# acks_late + reject_on_worker_lost: if a worker crashes mid-process,
+# the task is re-queued instead of silently lost.
+@app.task(
+    ignore_result=True,
+    time_limit=settings.WORKERS_MAX_TIME_LIMIT,
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
 def process_task(taskId):
     lock_id = 'task_lock_{}'.format(taskId)
     cancel_monitor = None

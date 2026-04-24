@@ -1,18 +1,81 @@
-# Chaining this file to the main docker-compose file adds
-# a default processing node instance. This is best for users
-# who are just getting started with WebODM.
+# Shared NodeODM architecture (one long-lived node, many projects).
+#
+# Single `node-odm-1` serves ALL projects. NodeODM's -q flag controls
+# how many tasks can run concurrently on this node. Different projects
+# run in parallel on free slots. Same project's tasks serialize via
+# the RC backend's per-project queue.
+#
+# Elastic CPU sharing: when only 1 task runs, it uses all available
+# cores. When N tasks run, the kernel fair-shares. No per-task
+# max-concurrency cap is imposed (we want tasks to grab idle cores).
+#
+# Sizing:
+#   WO_NODE_PARALLEL default = 8  (good for 4-8 core hosts)
+#   For bigger hosts, set it higher: WO_NODE_PARALLEL=32 docker compose ...
+#
+# Start:
+#   docker compose -f docker-compose.yml -f docker-compose.nodeodm.yml up -d
 
 version: '2.1'
 services:
   webapp:
     depends_on:
-      - node-odx-1
-    environment:
-      - WO_DEFAULT_NODES
-  node-odx-1:
-    image: webodm/nodeodx
-    container_name: node-odx-1
+      - node-odm-1
+
+  # Long-lived, shared processing node — zero spawn overhead, lowest
+  # idle RAM footprint. All projects submit tasks here; NodeODM
+  # schedules them across the -q slots.
+  node-odm-1:
+    image: opendronemap/nodeodm
+    container_name: node-odm-1
     expose:
       - "3000"
     restart: unless-stopped
     oom_score_adj: 500
+    # -q N = max concurrent slots NodeODM will ACCEPT. Tasks beyond
+    # the CPU/RAM limit still queue internally. Override per host:
+    #   WO_NODE_PARALLEL=40 docker compose ... up -d
+    command: ["-q", "${WO_NODE_PARALLEL:-20}"]
+
+  # Auto-registers admin user + node-odm-1 on every `up -d` (idempotent).
+  init-admin:
+    image: webodm/webodm_webapp
+    container_name: webodm-init-admin
+    restart: "no"
+    depends_on:
+      - webapp
+      - node-odm-1
+    working_dir: /webodm
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo "[init-admin] waiting for ALL webapp migrations to finish..."
+        # Poll for `app_profile` (created by WebODM's `app` migrations, which
+        # run AFTER Django's built-in `auth` migrations). Just checking
+        # auth_user isn't enough — creating an admin user fires a post_save
+        # signal that requires Profile table to exist.
+        for i in $$(seq 1 180); do
+          python manage.py shell -c "from app.models.profile import Profile; Profile.objects.count()" >/dev/null 2>&1 && break
+          sleep 3
+        done
+        echo "[init-admin] ensuring admin + node-odm-1 registration..."
+        python manage.py shell << 'PY'
+        from django.contrib.auth.models import User
+        from nodeodm.models import ProcessingNode
+        u, created = User.objects.get_or_create(
+            username="admin",
+            defaults={"is_superuser": True, "is_staff": True, "is_active": True, "email": "admin@local"},
+        )
+        u.is_superuser = u.is_staff = u.is_active = True
+        u.set_password("admin")
+        u.save()
+        # Register the long-lived shared node (idempotent).
+        ProcessingNode.objects.filter(hostname="node-odx-1").delete()  # kill bogus default
+        ProcessingNode.objects.update_or_create(
+            hostname="node-odm-1", port=3000,
+            defaults={"label": "node-odm-1"},
+        )
+        nodes = list(ProcessingNode.objects.values_list("hostname", flat=True))
+        print(f"[init-admin] admin ready (created={created}); nodes: {nodes}")
+        PY
+        echo "[init-admin] done."

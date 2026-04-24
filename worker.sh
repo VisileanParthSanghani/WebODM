@@ -58,7 +58,19 @@ start(){
 	action=$1
 
 	echo "Starting worker using broker at $WO_BROKER"
-	celery -A worker worker --autoscale $WEB_CONCURRENCY,2 --max-tasks-per-child 1000 --loglevel=warn > /dev/null
+	# Celery tuning for RC's burst workload:
+	#   --autoscale MAX,MIN: dynamic pool (grows up to WEB_CONCURRENCY, idle=2)
+	#   --max-tasks-per-child 1000: recycle workers to avoid memory creep
+	#   --prefetch-multiplier 1: long-running task-poll shouldn't hog the queue
+	#   --without-gossip/mingle/heartbeat: reduce inter-worker chatter
+	celery -A worker worker \
+		--autoscale $WEB_CONCURRENCY,2 \
+		--max-tasks-per-child 1000 \
+		--prefetch-multiplier 1 \
+		--without-gossip \
+		--without-mingle \
+		--without-heartbeat \
+		--loglevel=warn > /dev/null
 }
 
 start_scheduler(){

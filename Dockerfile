@@ -160,3 +160,8 @@ COPY --from=build /usr/bin/ffmpeg /usr/bin/ffmpeg
 COPY --from=build $WORKDIR ./
 
 VOLUME /webodm/app/media
+
+# Healthcheck — tells Docker when the webapp is ready to accept traffic.
+# 90 s grace period lets migrations + plugin loading complete on first boot.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+  CMD curl -fsS http://localhost:8000/api/ >/dev/null 2>&1 || exit 1

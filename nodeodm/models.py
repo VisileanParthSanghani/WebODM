@@ -66,6 +66,12 @@ class ProcessingNode(models.Model):
         return self.last_refreshed is not None and \
                self.last_refreshed >= timezone.now() - timedelta(minutes=settings.NODE_OFFLINE_MINUTES)
 
+    # Cache TTL for node info — skip re-polling during this window.
+    # In RC's ephemeral architecture the node is created/destroyed per task,
+    # so once we've polled it fresh, it doesn't need polling again for a
+    # while. Dramatically reduces HTTP fan-out on node-list endpoints.
+    _NODE_INFO_CACHE_SECONDS = 10
+
     def update_node_info(self):
         """
         Retrieves information and options from the node API
@@ -73,6 +79,13 @@ class ProcessingNode(models.Model):
 
         :returns: True if information could be updated, False otherwise
         """
+        # Skip update if we polled within the cache TTL — saves an HTTP
+        # round-trip plus a DB write on the hot path.
+        if self.last_refreshed is not None:
+            age = (timezone.now() - self.last_refreshed).total_seconds()
+            if age < self._NODE_INFO_CACHE_SECONDS:
+                return True
+
         api_client = self.api_client(timeout=5)
         try:
             info = api_client.info()
